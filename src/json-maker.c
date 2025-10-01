@@ -32,11 +32,16 @@
   * @param remLen Pointer to remaining length of dest
   * @return Pointer to the null character of the destination string. */
 static char* chtoa( char* dest, char ch, size_t* remLen ) {
-    if (*remLen != 0) {
+    if (0 != *remLen) {
         --*remLen;
-        *dest   = ch;
-        *++dest = '\0';
+        *dest++   = ch;
     }
+    if (0 == *remLen)
+    {
+        ++*remLen;
+        --dest;
+    }
+    *dest = '\0';
     return dest;
 }
 
@@ -48,6 +53,11 @@ static char* chtoa( char* dest, char ch, size_t* remLen ) {
 static char* atoa( char* dest, char const* src, size_t* remLen  ) {
     for( ; *src != '\0' && *remLen != 0; ++dest, ++src, --*remLen )
         *dest = *src;
+    if (0 == *remLen)
+    {
+        ++*remLen;
+        --dest;
+    }
     *dest = '\0';
     return dest;
 }
@@ -222,6 +232,7 @@ char* json_end( char* dest, size_t* remLen ) {
     if ( ',' == dest[-1] ) {
         dest[-1] = '\0';
         --dest;
+        *dest = '\0';
         ++*remLen;
     }
     return dest;
@@ -229,9 +240,17 @@ char* json_end( char* dest, size_t* remLen ) {
 
 #ifdef NO_SPRINTF
 
-static char* format( char* dest, int len, int isnegative ) {
-    if ( isnegative )
+static char* format( char* dest, int len, int isnegative, size_t *remLen ) {
+    if ( isnegative && 0 != *remLen )
+    {
         dest[ len++ ] = '-';
+        --*remLen;
+    }
+    if (0 == *remLen)
+    {
+        --len;
+        ++*remLen;
+    }
     dest[ len ] = '\0';
     int head = 0;
     int tail = len - 1;
@@ -245,36 +264,38 @@ static char* format( char* dest, int len, int isnegative ) {
     return dest + len;
 }
 
-#define numtoa( func, type, utype )         \
-static char* func( char* dest, type val ) { \
-    enum { base = 10 };                     \
-    if ( 0 == val )                         \
-        return chtoa( dest, '0' );          \
-    int const isnegative = 0 > val;         \
-    utype num = isnegative ? -val : val;    \
-    int len = 0;                            \
-    while( 0 != num ) {                     \
-        int rem = num % base;               \
-        dest[ len++ ] = rem + '0';          \
-        num = num / base;                   \
-    }                                       \
-    return format( dest, len, isnegative ); \
-}                                           \
+#define numtoa( func, type, utype )                         \
+static char* func( char* dest, type val, size_t *remLen ) { \
+    enum { base = 10 };                                     \
+    if ( 0 == val )                                         \
+        return chtoa( dest, '0', remLen );                  \
+    int const isnegative = 0 > val;                         \
+    utype num = isnegative ? -val : val;                    \
+    int len = 0;                                            \
+    while( 0 != num && *remLen != 0 ) {                     \
+        int rem = num % base;                               \
+        dest[ len++ ] = rem + '0';                          \
+        --*remLen;                                          \
+        num = num / base;                                   \
+    }                                                       \
+    return format( dest, len, isnegative, remLen );         \
+}                                           
 
-#define json_num( func, func2, type )                       \
-char* func( char* dest, char const* name, type value ) {    \
-    dest = primitivename( dest, name );                     \
-    dest = func2( dest, value );                            \
-    dest = chtoa( dest, ',' );                              \
-    return dest;                                            \
-}                                                           \
+#define json_num( func, func2, type )                                       \
+char* func( char* dest, char const* name, type value, size_t *remLen ) {    \
+    dest = primitivename( dest, name, remLen );                             \
+    dest = func2( dest, value, remLen );                                    \
+    dest = chtoa( dest, ',', remLen );                                      \
+    return dest;                                                            \
+}                                                           
 
 #define ALL_TYPES \
-    X( int,      int,          unsigned int        ) \
-    X( long,     long,         unsigned long       ) \
-    X( uint,     unsigned int, unsigned int        ) \
-    X( ulong,    unsigned      long, unsigned long ) \
-    X( verylong, long long,    unsigned long long  ) \
+    X( int,       int,                unsigned int        ) \
+    X( long,      long,               unsigned long       ) \
+    X( uint,      unsigned int,       unsigned int        ) \
+    X( ulong,     unsigned long,      unsigned long       ) \
+    X( verylong,  long long,          unsigned long long  ) \
+    X( uverylong, unsigned long long, unsigned long long  )
 
 #define X( name, type, utype ) numtoa( name##toa, type, utype )
 ALL_TYPES
@@ -284,30 +305,102 @@ ALL_TYPES
 ALL_TYPES
 #undef X
 
-char* json_double( char* dest, char const* name, double value ) {
-    return json_verylong( dest, name, value );
+#ifndef JSON_DBL_PREC
+#define JSON_DBL_PREC 6   /* Default fractional precision for double output */
+#endif
+
+/* Simple check for finiteness: true if neither NaN nor Inf */
+static int json_isfinite(double x) {
+    return (x == x) && ((x - x) == 0.0); /* NaN != NaN and Inf - Inf → NaN */
+}
+
+/* Precomputed powers of ten for fractional scaling */
+static const unsigned long long json_pow10[] = {
+    1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL,
+    1000000ULL, 10000000ULL, 100000000ULL, 1000000000ULL,
+    10000000000ULL, 100000000000ULL, 1000000000000ULL,
+    10000000000000ULL, 100000000000000ULL, 1000000000000000ULL,
+};
+
+/* Write the fractional digits with zero padding up to `prec` digits */
+static char* json_write_frac_fixed(char* dest,
+                                   unsigned long long frac_scaled,
+                                   int prec,
+                                   size_t* remLen) {
+    for (int i = prec - 1; i >= 0; --i) {
+        unsigned long long div = json_pow10[i];
+        char d = (char)('0' + (char)((frac_scaled / div) % 10ULL));
+        dest = chtoa(dest, d, remLen);
+    }
+    return dest;
+}
+
+char* json_double(char* dest, char const* name, double value, size_t* remLen) {
+    dest = primitivename(dest, name, remLen);
+
+    if (!json_isfinite(value)) {
+        /* JSON does not support NaN/Infinity → map to null */
+        dest = atoa(dest, "null,", remLen);
+        return dest;
+    }
+
+    /* Handle sign */
+    if (value < 0) {
+        dest = chtoa(dest, '-', remLen);
+        value = -value;
+    }
+
+    /* Split into integer and fractional part */
+    unsigned long long ipart = (unsigned long long)value;
+    double frac = value - (double)ipart;
+
+    int prec = (JSON_DBL_PREC < (int)(sizeof(json_pow10)/sizeof(json_pow10[0]))-1)
+               ? JSON_DBL_PREC
+               : (int)(sizeof(json_pow10)/sizeof(json_pow10[0]))-1;
+
+    unsigned long long scale = json_pow10[prec];
+    /* +0.5 for rounding */
+    unsigned long long fscaled = (unsigned long long)(frac * (double)scale + 0.5);
+
+    /* Handle fractional overflow, e.g. 0.999999 → 1.000000 */
+    if (fscaled >= scale) {
+        fscaled = 0;
+        ++ipart;
+    }
+
+    /* Write integer part */
+    dest = uverylongtoa(dest, ipart, remLen);
+
+    if (prec > 0) {
+        dest = chtoa(dest, '.', remLen);
+        dest = json_write_frac_fixed(dest, fscaled, prec, remLen);
+    }
+
+    dest = chtoa(dest, ',', remLen);
+    return dest;
 }
 
 #else
 
 #include <stdio.h>
+#include <math.h>
 
-#define ALL_TYPES \
-    X( json_int,      int,           "%d"   ) \
-    X( json_long,     long,          "%ld"  ) \
-    X( json_uint,     unsigned int,  "%u"   ) \
-    X( json_ulong,    unsigned long, "%lu"  ) \
-    X( json_verylong, long long,     "%lld" ) \
-    X( json_double,   double,        "%g"   ) \
+#define ALL_TYPES                                   \
+    X( json_int,       int,                "%d"   ) \
+    X( json_long,      long,               "%ld"  ) \
+    X( json_uint,      unsigned int,       "%u"   ) \
+    X( json_ulong,     unsigned long,      "%lu"  ) \
+    X( json_verylong,  long long,          "%lld" ) \
+    X( json_uverylong, unsigned long long, "%llu" )
 
 
-#define json_num( funcname, type, fmt )                         \
+#define json_num( funcname, type, fmt )                                             \
 char* funcname( char* dest, char const* name, type value, size_t* remLen  ) {       \
     int digitLen;                                                                   \
     dest = primitivename( dest, name, remLen );                                     \
     digitLen = snprintf( dest, *remLen, fmt, value );                               \
     if(digitLen >= (int)*remLen+1){                                                 \
-    	digitLen = (int)*remLen;}                                                     \
+    	digitLen = (int)*remLen;}                                                   \
     *remLen -= (size_t)digitLen;                                                    \
     dest += digitLen;                                                               \
     dest = chtoa( dest, ',', remLen );                                              \
@@ -318,5 +411,32 @@ char* funcname( char* dest, char const* name, type value, size_t* remLen  ) {   
 ALL_TYPES
 #undef X
 
+char* json_double(char* dest, char const* name, double value, size_t* remLen) {
+    dest = primitivename(dest, name, remLen);
+
+    if (!isfinite(value)) {
+        dest = atoa(dest, "null,", remLen);
+        return dest;
+    }
+
+    /* Use high precision for JSON serialization */
+    int wrote = snprintf(dest, *remLen, "%.17g", value);
+
+    if (wrote < 0) {
+        /* snprintf error → fallback to null */
+        dest = atoa(dest, "null,", remLen);
+        return dest;
+    } else if ((size_t)wrote >= *remLen) {
+        /* Output was truncated: snprintf wrote *remLen-1 chars + NUL */
+        dest += *remLen - 1;
+        *remLen = 1;
+    } else {
+        dest += wrote;
+        *remLen -= (size_t)wrote;
+    }
+
+    dest = chtoa(dest, ',', remLen);
+    return dest;
+}
 
 #endif
